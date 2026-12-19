@@ -289,8 +289,9 @@ struct TrackEditor: View {
         VStack(spacing: 10) {
             PhotosPicker(selection: $picker, matching: .images) {
                 VStack(spacing: 12) {
-                    Image(uiImage: photo).resizable().scaledToFill().frame(width: 188, height: 188)
-                        .clipShape(RoundedRectangle(cornerRadius: 38))
+                    Image(uiImage: photo).resizable().scaledToFit()
+                        .frame(maxWidth: 310, maxHeight: 236)
+                        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                         .overlay(alignment: .bottomTrailing) {
                             Image(systemName: "photo").frame(width: 43, height: 43)
                                 .glassEffect(.regular.interactive(), in: Circle()).padding(10)
@@ -311,7 +312,7 @@ struct TrackEditor: View {
                         guard let raw = try await pick.loadTransferable(type: Data.self) else {
                             throw CocoaError(.fileReadCorruptFile)
                         }
-                        let jpeg = await Task.detached(priority: .userInitiated) { Disk.square(raw) }.value
+                        let jpeg = await Task.detached(priority: .userInitiated) { Disk.coverJPEG(raw) }.value
                         guard let jpeg else { throw CocoaError(.fileReadCorruptFile) }
                         drafts[target].jpeg = jpeg
                         drafts[target].removeCover = false

@@ -12,10 +12,14 @@ struct NowPlaying: View {
     var body: some View {
         GeometryReader { geo in
             let h = geo.size.height
-            let artworkHeight = max(120, h - (h < 585 ? 241 : 292))
+            let controlsHeight = min(h * 0.53, max(240, min(292, h * 0.425)))
+            let artworkHeight = max(0, h - controlsHeight)
             VStack(spacing: 0) {
                 ZStack(alignment: .top) {
-                    cover(width: geo.size.width, height: artworkHeight)
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(swipe)
+                        .accessibilityHidden(true)
                     HStack {
                         Brand(animated: model.playing)
                         Spacer()
@@ -32,7 +36,7 @@ struct NowPlaying: View {
                             .tint(.white)
                         }
                     }
-                    .padding(.horizontal, 22).padding(.top, 8)
+                    .padding(.horizontal, 22).padding(.top, 10)
                 }
                 .frame(height: artworkHeight)
                 VStack(spacing: 0) {
@@ -48,6 +52,18 @@ struct NowPlaying: View {
                 .padding(.bottom, h < 585 ? 12 : 26)
             }
             .frame(width: geo.size.width, height: h)
+            .background(alignment: .top) {
+                // Only the artwork goes under the status bar. Controls keep their safe area.
+                GeometryReader { canvas in
+                    let expanded = max(0, canvas.size.height - h)
+                    let top = max(expanded, geo.safeAreaInsets.top)
+                    cover(width: canvas.size.width, height: artworkHeight + top)
+                        .offset(y: expanded - top)
+                }
+                .ignoresSafeArea(.container, edges: .top)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
         }
         .background(Color.ink.ignoresSafeArea())
         .confirmationDialog("Удалить трек из MONO?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible, presenting: deleting) { chosen in
@@ -61,39 +77,59 @@ struct NowPlaying: View {
 
     private func cover(width: CGFloat, height: CGFloat) -> some View {
         let photo = Art.image(track)
-        let side = min(width * 0.72, max(90, height - 90))
+        let aspect = photo.size.width / max(photo.size.height, 1)
+        // Fit wide covers to the display width. Continue their colours above and below.
+        let sharpHeight = min(height, width / max(0.01, aspect))
+        let feather = min(0.18, max(0, height - sharpHeight) / max(sharpHeight, 1))
+        let drift = reduce ? 0 : offset
+        let zoom: CGFloat = model.playing && !reduce ? 1.035 : 1
         return ZStack {
-            Image(uiImage: photo).resizable().scaledToFill()
-                .frame(width: width, height: height).clipped()
-                .blur(radius: track.cover == nil ? 0 : 36)
-                .scaleEffect(model.playing && !reduce ? 1.09 : 1.025)
-                .opacity(track.cover == nil ? 1 : 0.65)
-            LinearGradient(stops: [
-                .init(color: .black.opacity(0.52), location: 0),
-                .init(color: .clear, location: 0.26),
-                .init(color: .clear, location: 0.69),
-                .init(color: .ink, location: 1)
-            ], startPoint: .top, endPoint: .bottom)
-            if track.cover != nil {
-                Image(uiImage: photo).resizable().scaledToFill()
-                    .frame(width: side, height: side)
-                    .clipShape(RoundedRectangle(cornerRadius: side * 0.09))
-                    .shadow(color: .black.opacity(0.46), radius: 19, y: 12)
-                    .scaleEffect(model.playing ? 1 : 0.91)
-                    .offset(y: 20)
+            ZStack {
+                Image(uiImage: photo)
+                    .resizable().scaledToFill()
+                    .frame(width: width, height: height)
+                    .clipped()
+                    .scaleEffect(1.28)
+                    .blur(radius: 26, opaque: true)
+                    .opacity(0.88)
+                Image(uiImage: photo)
+                    .resizable().scaledToFill()
+                    .frame(width: width, height: sharpHeight)
+                    .clipped()
+                    .mask {
+                        LinearGradient(stops: [
+                            .init(color: feather > 0 ? .clear : .white, location: 0),
+                            .init(color: .white, location: feather),
+                            .init(color: .white, location: 1 - feather),
+                            .init(color: feather > 0 ? .clear : .white, location: 1)
+                        ], startPoint: .top, endPoint: .bottom)
+                    }
+                    .scaleEffect(zoom + abs(drift) * 2 / max(1, width))
+                    .offset(x: drift, y: max(0, height - sharpHeight) * 0.12)
+                    .animation(reduce ? nil : .easeInOut(duration: 1.3), value: model.playing)
             }
+            .frame(width: width, height: height)
+            .id(track.cover ?? track.id.uuidString)
+            .transition(.opacity)
+            // Continuous contrast behind the clock, logo and glass controls.
+            LinearGradient(stops: [
+                .init(color: Color.black.opacity(0.68), location: 0),
+                .init(color: Color.black.opacity(0.44), location: 0.18),
+                .init(color: Color.clear, location: 0.39),
+                .init(color: Color.clear, location: 0.62),
+                .init(color: Color.ink.opacity(0.19), location: 0.74),
+                .init(color: Color.ink.opacity(0.68), location: 0.88),
+                .init(color: Color.ink, location: 1)
+            ], startPoint: .top, endPoint: .bottom)
         }
         .frame(width: width, height: height)
         .clipped()
-        .id(track.id)
-        .transition(.opacity.combined(with: .scale(scale: 0.94)))
-        .rotation3DEffect(.degrees(Double(offset) * 0.1), axis: (x: 0, y: 1, z: 0))
-        .offset(x: offset)
-        .animation(spring, value: track.id)
-        .animation(spring, value: model.playing)
-        .contentShape(Rectangle())
-        .gesture(DragGesture(minimumDistance: 14).onChanged { v in
-            if !reduce { offset = v.translation.width * 0.35 }
+        .animation(reduce ? nil : .easeInOut(duration: 0.48), value: track.cover ?? track.id.uuidString)
+    }
+
+    private var swipe: some Gesture {
+        DragGesture(minimumDistance: 14).onChanged { v in
+            if !reduce { offset = min(16, max(-16, v.translation.width * 0.14)) }
         }.onEnded { v in
             withAnimation(spring) {
                 offset = 0
@@ -101,7 +137,7 @@ struct NowPlaying: View {
                     model.step(v.translation.width < 0 ? 1 : -1)
                 }
             }
-        })
+        }
     }
 
     private var metadata: some View {

@@ -145,14 +145,14 @@ enum Disk {
         let asset = AVURLAsset(url: file)
         if let common = try? await asset.load(.commonMetadata) {
             for item in common where item.commonKey == .commonKeyArtwork {
-                if let raw = try? await item.load(.dataValue), let jpeg = square(raw) { return jpeg }
+                if let raw = try? await item.load(.dataValue), let jpeg = coverJPEG(raw) { return jpeg }
             }
         }
         if let metadata = try? await asset.load(.metadata) {
             for item in metadata {
                 let key = item.identifier?.rawValue ?? ""
                 guard key.hasSuffix("/APIC") || key.hasSuffix("/covr") || key.hasSuffix("/PIC") else { continue }
-                if let raw = try? await item.load(.dataValue), let jpeg = square(raw) { return jpeg }
+                if let raw = try? await item.load(.dataValue), let jpeg = coverJPEG(raw) { return jpeg }
             }
         }
         if file.pathExtension.lowercased() == "flac" { return try? flacCover(file) }
@@ -170,7 +170,7 @@ enum Disk {
             let size = header.dropFirst().reduce(0) { ($0 << 8) | Int($1) }
             if (header[0] & 127) == 6 {
                 guard let block = try file.read(upToCount: size), block.count == size else { break }
-                if let (type, image) = pictureBlock(block), let jpeg = square(image) {
+                if let (type, image) = pictureBlock(block), let jpeg = coverJPEG(image) {
                     if type == 3 { return jpeg }
                     if fallback == nil { fallback = jpeg }
                 }
@@ -247,7 +247,7 @@ enum Disk {
         return result
     }
 
-    static func square(_ data: Data) -> Data? {
+    static func coverJPEG(_ data: Data) -> Data? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -255,10 +255,8 @@ enum Disk {
         ]
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
-        let side = min(image.width, image.height)
-        let bounds = CGRect(x: (image.width - side)/2, y: (image.height - side)/2, width: side, height: side)
-        guard let crop = image.cropping(to: bounds) else { return nil }
-        return UIImage(cgImage: crop).jpegData(compressionQuality: 0.88)
+        // Store the proportions of the source. Only small thumbnails use a square frame.
+        return UIImage(cgImage: image).jpegData(compressionQuality: 0.9)
     }
 }
 
