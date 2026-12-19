@@ -23,7 +23,7 @@ APP="$OUT/DerivedData/Build/Products/Release-iphoneos/MONO.app"
 test -f "$APP/MONO"
 test -f "$APP/Assets.car"
 test -f "$APP/PrivacyInfo.xcprivacy"
-xcrun lipo -verify_arch arm64 "$APP/MONO"
+xcrun lipo "$APP/MONO" -verify_arch arm64
 mkdir -p "$WORK/Payload"
 ditto "$APP" "$WORK/Payload/MONO.app"
 (cd "$WORK" && /usr/bin/zip -qry "MONO.ipa" Payload)
