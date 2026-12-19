@@ -19,6 +19,7 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var page: Page = .player
     @Published var picking = false
     @Published var preparing = false
+    @Published private(set) var importStatus = "Открываем музыку…"
     @Published var batch: Batch?
     @Published var problem: String?
     @Published var queueVisible = false
@@ -62,20 +63,46 @@ final class Player: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func importFiles(_ urls: [URL]) {
-        guard !urls.isEmpty, !preparing, catalogReadable else { return }
+        guard !urls.isEmpty, !preparing else { return }
+        guard catalogReadable else {
+            problem = "Медиатека недоступна. Закрой MONO и открой снова."
+            return
+        }
+        importStatus = "Открываем музыку…"
         preparing = true
         let existing = tracks
         Task {
-            let items = await Task.detached(priority: .userInitiated) {
-                Disk.prepare(urls, existing: existing)
+            let result = await Task.detached(priority: .userInitiated) { [self] in
+                await Disk.prepare(urls, existing: existing) { [self] n in
+                    await self.reportProgress(n, total: urls.count)
+                }
             }.value
             preparing = false
-            guard !items.isEmpty else {
-                problem = "Треки уже есть в медиатеке или их не удалось открыть. Попробуй другой аудиофайл."
+            guard !result.drafts.isEmpty else {
+                problem = result.message
                 return
             }
-            batch = Batch(items: items, editing: false, skipped: urls.count - items.count)
+            batch = Batch(items: result.drafts, editing: false, skipped: urls.count - result.drafts.count)
         }
+    }
+
+    private func reportProgress(_ n: Int, total: Int) {
+        importStatus = total > 1 ? "Открываем трек \(n) из \(total)" : "Читаем трек и обложку…"
+    }
+
+    // Load only the currently visible waveform. New tracks are immediately playable.
+    func requestWaveform(_ track: Track) async {
+        guard track.waveform.isEmpty, selected == track.id else { return }
+        let job = Task.detached(priority: .utility) { () -> [Float] in
+            do {
+                let file = try AVAudioFile(forReading: track.url, commonFormat: .pcmFormatFloat32, interleaved: false)
+                return try Disk.peaks(file)
+            } catch { return [] }
+        }
+        let values = await withTaskCancellationHandler(operation: { await job.value }, onCancel: { job.cancel() })
+        guard !Task.isCancelled, !values.isEmpty,
+              let i = tracks.firstIndex(where: { $0.id == track.id }) else { return }
+        tracks[i].waveform = values
     }
 
     func edit() {

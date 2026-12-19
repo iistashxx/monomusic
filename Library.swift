@@ -34,6 +34,19 @@ struct Batch: Identifiable {
     var skipped = 0
 }
 
+struct ImportResult: Sendable {
+    var drafts: [Draft] = []
+    var duplicates = 0
+    var failures: [String] = []
+    var message: String {
+        var lines: [String] = []
+        if duplicates > 0 { lines.append("Уже в медиатеке или в этой подборке: \(duplicates).") }
+        lines.append(contentsOf: failures.prefix(3))
+        if failures.count > 3 { lines.append("Ещё файлов с ошибкой: \(failures.count - 3).") }
+        return lines.isEmpty ? "Не удалось получить выбранные файлы." : lines.joined(separator: "\n")
+    }
+}
+
 func clock(_ seconds: Double) -> String {
     let n = seconds.isFinite ? Int(max(0, seconds)) : 0
     return String(format: "%d:%02d", n / 60, n % 60)
@@ -75,27 +88,37 @@ enum Disk {
         return peaks.map { $0.isFinite ? min(1, $0 / norm) : 0 }
     }
 
-    static func prepare(_ urls: [URL], existing: [Track]) -> [Draft] {
+    static func prepare(_ urls: [URL], existing: [Track],
+                        progress: @Sendable (Int) async -> Void) async -> ImportResult {
         let fm = FileManager.default
-        try? fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        var result = ImportResult()
+        do { try fm.createDirectory(at: staging, withIntermediateDirectories: true) }
+        catch {
+            result.failures.append("Не удалось создать временную папку. " + error.localizedDescription)
+            return result
+        }
         var known = Set(existing.map(\.key))
-        var drafts: [Draft] = []
-        for url in urls {
+        for (index, url) in urls.enumerated() {
+            await progress(index + 1)
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
             let id = UUID()
             let name = id.uuidString + "." + url.pathExtension.lowercased()
             let copy = staging.appendingPathComponent(name)
+            var copied = false
             do {
                 try fm.copyItem(at: url, to: copy)
                 let size = Int64(try copy.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+                guard size > 0 else { throw CocoaError(.fileReadCorruptFile) }
+                copied = true
                 guard !known.contains(url.lastPathComponent + "|" + String(size)) else {
+                    result.duplicates += 1
                     try? fm.removeItem(at: copy)
                     continue
                 }
                 let player = try AVAudioPlayer(contentsOf: copy)
                 guard player.duration.isFinite, player.duration > 0 else { throw CocoaError(.fileReadCorruptFile) }
-                let envelope = (try? peaks(AVAudioFile(forReading: copy, commonFormat: .pcmFormatFloat32, interleaved: false))) ?? []
+                let artwork = await embeddedArtwork(copy)
                 let raw = url.deletingPathExtension().lastPathComponent
                     .replacingOccurrences(of: " — ", with: " - ").replacingOccurrences(of: " – ", with: " - ")
                 let tokens = raw.components(separatedBy: " - ")
@@ -103,12 +126,79 @@ enum Disk {
                 let title = tokens.count > 1 ? tokens.dropFirst().joined(separator: " — ") : raw
                 let t = Track(id: id, filename: name, original: url.lastPathComponent, bytes: size,
                               title: title, artist: artist, duration: player.duration,
-                              background: (existing.count + drafts.count) % 4, waveform: envelope)
+                              background: (existing.count + result.drafts.count) % 4, waveform: [])
                 known.insert(t.key)
-                drafts.append(Draft(track: t, file: copy))
-            } catch { try? fm.removeItem(at: copy) }
+                result.drafts.append(Draft(track: t, file: copy, jpeg: artwork))
+            } catch {
+                try? fm.removeItem(at: copy)
+                let detail = copied
+                    ? "Формат не поддерживается, файл повреждён или защищён."
+                    : "Не удалось скопировать файл. Проверь загрузку в «Файлах» и свободное место."
+                result.failures.append("«\(url.lastPathComponent)». \(detail) \(error.localizedDescription)")
+            }
         }
-        return drafts
+        return result
+    }
+
+    // Only artwork may come from tags. Text always comes from the filename or user input.
+    static func embeddedArtwork(_ file: URL) async -> Data? {
+        let asset = AVURLAsset(url: file)
+        if let common = try? await asset.load(.commonMetadata) {
+            for item in common where item.commonKey == .commonKeyArtwork {
+                if let raw = try? await item.load(.dataValue), let jpeg = square(raw) { return jpeg }
+            }
+        }
+        if let metadata = try? await asset.load(.metadata) {
+            for item in metadata {
+                let key = item.identifier?.rawValue ?? ""
+                guard key.hasSuffix("/APIC") || key.hasSuffix("/covr") || key.hasSuffix("/PIC") else { continue }
+                if let raw = try? await item.load(.dataValue), let jpeg = square(raw) { return jpeg }
+            }
+        }
+        if file.pathExtension.lowercased() == "flac" { return try? flacCover(file) }
+        return nil
+    }
+
+    // Some FLAC files expose a PICTURE block but no common AVFoundation artwork.
+    private static func flacCover(_ url: URL) throws -> Data? {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        guard try file.read(upToCount: 4) == Data("fLaC".utf8) else { return nil }
+        var fallback: Data?
+        for _ in 0..<128 {
+            guard let header = try file.read(upToCount: 4), header.count == 4 else { break }
+            let size = header.dropFirst().reduce(0) { ($0 << 8) | Int($1) }
+            if (header[0] & 127) == 6 {
+                guard let block = try file.read(upToCount: size), block.count == size else { break }
+                if let (type, image) = pictureBlock(block), let jpeg = square(image) {
+                    if type == 3 { return jpeg }
+                    if fallback == nil { fallback = jpeg }
+                }
+            } else {
+                let start = try file.offset()
+                try file.seek(toOffset: start + UInt64(size))
+            }
+            if (header[0] & 128) != 0 { break }
+        }
+        return fallback
+    }
+
+    private static func pictureBlock(_ data: Data) -> (Int, Data)? {
+        var cursor = 0
+        func number() -> Int? {
+            guard cursor + 4 <= data.count else { return nil }
+            let n = data[cursor..<(cursor + 4)].reduce(0) { ($0 << 8) | Int($1) }
+            cursor += 4
+            return n
+        }
+        guard let type = number() else { return nil }
+        for _ in 0..<2 {
+            guard let length = number(), length <= data.count - cursor else { return nil }
+            cursor += length
+        }
+        cursor += 16
+        guard let length = number(), length > 0, length <= data.count - cursor else { return nil }
+        return (type, data.subdata(in: cursor..<(cursor + length)))
     }
 
     static func discard(_ drafts: [Draft]) {

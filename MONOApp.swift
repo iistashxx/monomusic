@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import UIKit
 
 @main
 struct MONOApp: App {
@@ -22,6 +23,8 @@ extension Color {
 
 struct RootView: View {
     @EnvironmentObject private var model: Player
+    @State private var pickedURLs: [URL] = []
+    @State private var pickerClosed = true
     @Environment(\.scenePhase) private var phase
     @AppStorage("introFinished") private var seen = false
     @Environment(\.accessibilityReduceMotion) private var reduce
@@ -54,7 +57,7 @@ struct RootView: View {
                 Color.black.opacity(0.35).ignoresSafeArea()
                 HStack(spacing: 14) {
                     ProgressView().tint(.white)
-                    Text("Готовим музыку").font(.headline)
+                    Text(model.importStatus).font(.headline)
                 }
                 .padding(22)
                 .glassEffect(.regular, in: Capsule())
@@ -65,12 +68,19 @@ struct RootView: View {
         .animation(reduce ? nil : .easeInOut(duration: 0.3), value: model.preparing)
         .onChange(of: model.tracks.isEmpty) { _, empty in if !empty { seen = true } }
         .onChange(of: phase) { _, next in if next == .active { model.checkSleep() } }
-        .fileImporter(isPresented: $model.picking, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
-            switch result {
-            case .success(let urls): model.importFiles(urls)
-            case .failure(let error):
-                if (error as NSError).code != NSUserCancelledError { model.problem = error.localizedDescription }
+        .onChange(of: model.picking) { _, visible in
+            if visible { pickerClosed = false }
+        }
+        .sheet(isPresented: $model.picking, onDismiss: {
+            pickerClosed = true
+            completePicking()
+        }) {
+            LocalAudioPicker { urls in
+                pickedURLs = urls
+                model.picking = false
+                if pickerClosed { completePicking() }
             }
+            .ignoresSafeArea()
         }
         .sheet(item: $model.batch) { batch in
             TrackEditor(batch: batch)
@@ -83,6 +93,53 @@ struct RootView: View {
         .alert("MONO", isPresented: Binding(get: { model.problem != nil }, set: { if !$0 { model.problem = nil } })) {
             Button("Хорошо") { model.problem = nil }
         } message: { Text(model.problem ?? "") }
+    }
+
+    // Present the editor only after Files has finished dismissing.
+    private func completePicking() {
+        let files = pickedURLs
+        pickedURLs = []
+        if !files.isEmpty { model.importFiles(files) }
+    }
+}
+
+private struct LocalAudioPicker: UIViewControllerRepresentable {
+    let finish: ([URL]) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(finish: finish) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let formats = ["mp3", "m4a", "aac", "wav", "flac", "aiff", "aif", "caf"]
+        var supported: [UTType] = [.audio]
+        for ext in formats {
+            if let type = UTType(filenameExtension: ext), !supported.contains(type) {
+                supported.append(type)
+            }
+        }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: supported, asCopy: true)
+        picker.delegate = context.coordinator
+        picker.allowsMultipleSelection = true
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+
+    @MainActor
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        private let finish: ([URL]) -> Void
+        private var delivered = false
+        init(finish: @escaping ([URL]) -> Void) { self.finish = finish }
+        private func deliver(_ urls: [URL]) {
+            guard !delivered else { return }
+            delivered = true
+            finish(urls)
+        }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            deliver(urls)
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            deliver([])
+        }
     }
 }
 

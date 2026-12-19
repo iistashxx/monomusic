@@ -39,6 +39,7 @@ struct NowPlaying: View {
                     metadata
                     Spacer(minLength: 8)
                     Scrubber(track: track).id(track.id)
+                        .task(id: track.id) { await model.requestWaveform(track) }
                     Spacer(minLength: 10)
                     transport(compact: h < 585)
                 }
