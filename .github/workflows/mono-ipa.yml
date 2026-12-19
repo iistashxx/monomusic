@@ -1,0 +1,43 @@
+name: Build MONO IPA
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Restore Xcode folders
+        shell: python3 {0}
+        run: |
+          from pathlib import Path as P
+          import json, shutil
+          def put(src, dst):
+              path = P(dst)
+              path.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(src, path)
+          put('project.pbxproj', 'MONO.xcodeproj/project.pbxproj')
+          put('MONO.xcscheme', 'MONO.xcodeproj/xcshareddata/xcschemes/MONO.xcscheme')
+          for f in [*P('.').glob('*.swift'), P('Info.plist'), P('PrivacyInfo.xcprivacy')]:
+              put(f, P('MONO') / f.name)
+          root = P('MONO/Assets.xcassets')
+          for f in P('.').glob('Contents*.json'):
+              folder = root
+              for image in json.loads(f.read_text()).get('images', []):
+                  name = P(image['filename']).name
+                  folder = root / ('AppIcon.appiconset' if name == 'AppIcon.png' else P(name).stem + '.imageset')
+                  put(name, folder / name)
+              put(f, folder / 'Contents.json')
+      - run: bash build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MONO-iOS
+          path: build/MONO.ipa
+          if-no-files-found: error
